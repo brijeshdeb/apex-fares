@@ -1,0 +1,458 @@
+// ApexFares — Prisma Schema
+// Run: npm run db:generate && npm run db:push
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ─────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────
+
+enum CabinClass {
+  ECONOMY
+  PREMIUM_ECONOMY
+  BUSINESS
+  FIRST
+}
+
+enum TripType {
+  ONE_WAY
+  ROUND_TRIP
+  MULTI_CITY
+}
+
+enum AlertStatus {
+  ACTIVE
+  TRIGGERED
+  EXPIRED
+  PAUSED
+}
+
+enum NotificationChannel {
+  EMAIL
+  PUSH
+  IN_APP
+}
+
+enum SubscriptionTier {
+  FREE
+  PRO
+  ELITE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  CANCELLED
+  PAST_DUE
+  TRIALING
+}
+
+enum AuditAction {
+  USER_CREATED
+  USER_UPDATED
+  USER_DELETED
+  ALERT_TRIGGERED
+  SUBSCRIPTION_CHANGED
+  ADMIN_ACTION
+  ITINERARY_SAVED
+  AFFILIATE_CLICK
+}
+
+// ─────────────────────────────────────────────────────────────
+// User
+// ─────────────────────────────────────────────────────────────
+
+model User {
+  id                String    @id @default(cuid())
+  /// Clerk user ID — null for users not yet synced
+  clerkId           String?   @unique
+  email             String    @unique
+  name              String?
+  avatarUrl         String?
+  preferredCurrency String    @default("USD")
+  preferredCabins   CabinClass[]
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  searchQueries    SearchQuery[]
+  savedItineraries SavedItinerary[]
+  priceAlerts      PriceAlert[]
+  notifications    Notification[]
+  affiliateClicks  AffiliateClick[]
+  subscription     UserSubscription?
+  auditLogs        AdminAuditLog[]   @relation("AuditUser")
+  adminActions     AdminAuditLog[]   @relation("AdminActor")
+
+  @@index([email])
+  @@index([clerkId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Airport + City
+// ─────────────────────────────────────────────────────────────
+
+model City {
+  id          String    @id @default(cuid())
+  code        String    @unique  // IATA metro code e.g. "NYC", "LON"
+  name        String
+  country     String
+  countryCode String    @db.Char(2)
+  airports    Airport[]
+
+  @@index([code])
+  @@index([countryCode])
+}
+
+model Airport {
+  id          String   @id @default(cuid())
+  iataCode    String   @unique @db.VarChar(3)
+  icaoCode    String?  @db.VarChar(4)
+  name        String
+  city        String
+  cityCode    String?  // references City.code
+  country     String
+  countryCode String   @db.Char(2)
+  timezone    String   // IANA timezone e.g. "America/New_York"
+  latitude    Float
+  longitude   Float
+  isActive    Boolean  @default(true)
+  /// Higher = appears first in autocomplete
+  searchRank  Int      @default(0)
+
+  cityRelation       City?          @relation(fields: [cityCode], references: [code])
+  departureSegments  FlightSegment[] @relation("DepartureAirport")
+  arrivalSegments    FlightSegment[] @relation("ArrivalAirport")
+  searchOrigins      SearchQuery[]   @relation("OriginAirport")
+  searchDestinations SearchQuery[]   @relation("DestinationAirport")
+
+  @@index([iataCode])
+  @@index([country])
+  @@index([cityCode])
+  @@index([searchRank(sort: Desc)])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Airline
+// ─────────────────────────────────────────────────────────────
+
+model Airline {
+  id       String   @id @default(cuid())
+  iataCode String   @unique @db.VarChar(2)
+  icaoCode String?  @db.VarChar(3)
+  name     String
+  logoUrl  String?
+  /// STAR_ALLIANCE | ONEWORLD | SKYTEAM | null
+  alliance String?
+  isActive Boolean  @default(true)
+
+  segments FlightSegment[]
+
+  @@index([iataCode])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Search Query (search history)
+// ─────────────────────────────────────────────────────────────
+
+model SearchQuery {
+  id              String     @id @default(cuid())
+  userId          String?    // null for anonymous searches
+  sessionId       String?    // browser session for anon users
+  tripType        TripType
+  cabinClass      CabinClass
+  originCode      String     @db.VarChar(3)
+  destinationCode String     @db.VarChar(3)
+  departureDate   DateTime
+  returnDate      DateTime?
+  adults          Int        @default(1)
+  children        Int        @default(0)
+  infants         Int        @default(0)
+  flexibleDates   Boolean    @default(false)
+  nearbyAirports  Boolean    @default(false)
+  currency        String     @default("USD") @db.VarChar(3)
+  createdAt       DateTime   @default(now())
+
+  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  origin      Airport? @relation("OriginAirport", fields: [originCode], references: [iataCode])
+  destination Airport? @relation("DestinationAirport", fields: [destinationCode], references: [iataCode])
+
+  @@index([userId])
+  @@index([originCode, destinationCode])
+  @@index([createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Flight Offer (normalized result from any provider)
+// ─────────────────────────────────────────────────────────────
+
+model FlightOffer {
+  id                  String     @id @default(cuid())
+  /// ID as given by the provider (used for deep link / booking)
+  providerId          String
+  providerName        String     // "mock" | "amadeus" | "duffel"
+  totalPrice          Decimal    @db.Decimal(10, 2)
+  currency            String     @db.VarChar(3)
+  cabinClass          CabinClass
+  tripType            TripType
+  /// Total elapsed time in minutes (all segments + layovers)
+  totalDuration       Int
+  /// Number of stops (0 = direct)
+  stops               Int
+  isRefundable        Boolean    @default(false)
+  baggageIncluded     Boolean    @default(false)
+  /// True if passenger must self-transfer (re-check baggage)
+  isSelfTransfer      Boolean    @default(false)
+  /// True if any segment is in a different cabin than booked
+  hasMixedCabin       Boolean    @default(false)
+  hasOvernightLayover Boolean    @default(false)
+  /// Deal score 0–100, computed by lib/scoring/dealScore.ts
+  dealScore           Float?
+  /// True if price is significantly below median for this route
+  isDeal              Boolean    @default(false)
+  /// Redirect URL to booking partner
+  deepLinkUrl         String?
+  /// Raw provider response (for debugging / re-normalization)
+  rawData             Json
+  /// When this offer expires (providers expire offers)
+  expiresAt           DateTime?
+  createdAt           DateTime   @default(now())
+
+  segments         FlightSegment[]
+  priceSnapshots   PriceSnapshot[]
+  savedItineraries SavedItinerary[]
+  affiliateClicks  AffiliateClick[]
+
+  @@index([providerName, providerId])
+  @@index([cabinClass, totalPrice])
+  @@index([isDeal])
+  @@index([createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Flight Segment (one leg of a journey)
+// ─────────────────────────────────────────────────────────────
+
+model FlightSegment {
+  id             String     @id @default(cuid())
+  flightOfferId  String
+  /// 0-indexed position in the itinerary
+  segmentOrder   Int
+  flightNumber   String
+  airlineCode    String     @db.VarChar(2)
+  departureCode  String     @db.VarChar(3)
+  arrivalCode    String     @db.VarChar(3)
+  departureTime  DateTime
+  arrivalTime    DateTime
+  /// Flight time in minutes (excludes layover)
+  duration       Int
+  aircraft       String?
+  cabinClass     CabinClass
+  /// Booking/fare class letter e.g. "J", "C", "I"
+  bookingClass   String?    @db.VarChar(1)
+  /// Minutes of layover BEFORE this segment (null for first segment)
+  layoverMinutes Int?
+
+  flightOffer      FlightOffer @relation(fields: [flightOfferId], references: [id], onDelete: Cascade)
+  airline          Airline?    @relation(fields: [airlineCode], references: [iataCode])
+  departureAirport Airport?    @relation("DepartureAirport", fields: [departureCode], references: [iataCode])
+  arrivalAirport   Airport?    @relation("ArrivalAirport", fields: [arrivalCode], references: [iataCode])
+
+  @@index([flightOfferId])
+  @@index([departureCode, arrivalCode])
+  @@index([departureTime])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Price Snapshot (fare history)
+// ─────────────────────────────────────────────────────────────
+
+model PriceSnapshot {
+  id            String      @id @default(cuid())
+  flightOfferId String
+  price         Decimal     @db.Decimal(10, 2)
+  currency      String      @db.VarChar(3)
+  capturedAt    DateTime    @default(now())
+
+  flightOffer FlightOffer @relation(fields: [flightOfferId], references: [id], onDelete: Cascade)
+
+  @@index([flightOfferId, capturedAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Saved Itinerary
+// ─────────────────────────────────────────────────────────────
+
+model SavedItinerary {
+  id            String   @id @default(cuid())
+  userId        String
+  flightOfferId String
+  notes         String?
+  savedAt       DateTime @default(now())
+
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  flightOffer FlightOffer @relation(fields: [flightOfferId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, flightOfferId])
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Price Alert
+// ─────────────────────────────────────────────────────────────
+
+model PriceAlert {
+  id              String      @id @default(cuid())
+  userId          String
+  originCode      String      @db.VarChar(3)
+  destinationCode String      @db.VarChar(3)
+  cabinClass      CabinClass
+  targetPrice     Decimal     @db.Decimal(10, 2)
+  currency        String      @default("USD") @db.VarChar(3)
+  departureFrom   DateTime?
+  departureTo     DateTime?
+  status          AlertStatus @default(ACTIVE)
+  lastCheckedAt   DateTime?
+  triggeredAt     DateTime?
+  triggeredPrice  Decimal?    @db.Decimal(10, 2)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notifications Notification[]
+
+  @@index([userId])
+  @@index([status, lastCheckedAt])
+  @@index([originCode, destinationCode])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Notification
+// ─────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String              @id @default(cuid())
+  userId    String
+  alertId   String?
+  channel   NotificationChannel
+  subject   String
+  body      String
+  isRead    Boolean             @default(false)
+  sentAt    DateTime?
+  createdAt DateTime            @default(now())
+
+  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  alert PriceAlert? @relation(fields: [alertId], references: [id], onDelete: SetNull)
+
+  @@index([userId, isRead])
+  @@index([alertId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Provider Mapping (external ID ↔ internal code)
+// ─────────────────────────────────────────────────────────────
+
+model ProviderMapping {
+  id           String   @id @default(cuid())
+  providerName String
+  externalId   String
+  /// "airport" | "airline" | "route"
+  entityType   String
+  internalCode String
+  metadata     Json?
+  createdAt    DateTime @default(now())
+
+  @@unique([providerName, externalId, entityType])
+  @@index([providerName, entityType])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Affiliate Click (revenue tracking)
+// ─────────────────────────────────────────────────────────────
+
+model AffiliateClick {
+  id            String   @id @default(cuid())
+  userId        String?
+  flightOfferId String
+  provider      String
+  deepLinkUrl   String
+  /// SHA-256 of IP address for privacy
+  ipHash        String?
+  userAgent     String?
+  clickedAt     DateTime @default(now())
+
+  user        User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  flightOffer FlightOffer @relation(fields: [flightOfferId], references: [id], onDelete: Cascade)
+
+  @@index([flightOfferId])
+  @@index([userId])
+  @@index([clickedAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Subscription
+// ─────────────────────────────────────────────────────────────
+
+model SubscriptionPlan {
+  id               String           @id @default(cuid())
+  tier             SubscriptionTier @unique
+  name             String
+  stripePriceId    String?          @unique
+  /// Monthly price in USD cents
+  monthlyUsdCents  Int
+  /// JSON array of feature strings shown on pricing page
+  features         Json
+  alertLimit       Int              @default(3)
+  searchHistoryDays Int             @default(7)
+  isActive         Boolean          @default(true)
+
+  subscriptions UserSubscription[]
+}
+
+model UserSubscription {
+  id                   String             @id @default(cuid())
+  userId               String             @unique
+  planId               String
+  stripeSubscriptionId String?            @unique
+  stripeCustomerId     String?
+  status               SubscriptionStatus
+  currentPeriodStart   DateTime
+  currentPeriodEnd     DateTime
+  cancelAtPeriodEnd    Boolean            @default(false)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  user User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan SubscriptionPlan @relation(fields: [planId], references: [id])
+
+  @@index([stripeSubscriptionId])
+  @@index([status])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Admin Audit Log
+// ─────────────────────────────────────────────────────────────
+
+model AdminAuditLog {
+  id           String      @id @default(cuid())
+  actorId      String?     // admin who took the action
+  targetUserId String?     // user affected (if applicable)
+  action       AuditAction
+  entityType   String?
+  entityId     String?
+  metadata     Json?
+  ipAddress    String?
+  createdAt    DateTime    @default(now())
+
+  actor      User? @relation("AdminActor", fields: [actorId], references: [id], onDelete: SetNull)
+  targetUser User? @relation("AuditUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([targetUserId])
+  @@index([action, createdAt])
+}
